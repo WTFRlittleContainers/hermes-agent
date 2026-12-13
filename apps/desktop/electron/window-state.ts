@@ -11,6 +11,44 @@ import type { WindowSizeMode } from './window-size-types'
 const MIN_WIDTH = 400
 const MIN_HEIGHT = 620
 
+// A work area shorter than MIN_HEIGHT (a phone-class panel, a heavily scaled
+// HiDPI screen) cannot host a window that tall: the compositor keeps the
+// requested floor, overflows the tile, and clips the bottom — the composer and
+// status bar — off-screen. Cap the floor at the usable share of the work area
+// instead, leaving room for compositor gaps.
+const MIN_HEIGHT_SHARE = 0.7
+
+// Compact (phone-class) windows also need headroom at the bottom for compositor
+// overlays that don't reserve space (floating docks, on-screen keyboards). Cap a
+// restored window at this share so rotating or reopening never parks the
+// composer under one. Keyed off the app's own mobile breakpoint (768 CSS px), so
+// ordinary laptop/desktop windows keep their saved size.
+const MAX_HEIGHT_SHARE = 0.82
+const COMPACT_WIDTH = 768
+
+// Saved-geometry garbage floor only — not a layout minimum. Anything below this
+// is a corrupt snapshot; real floors are applied against the live display.
+const MIN_RESTORABLE_HEIGHT = 200
+
+function minHeightFor(workArea?: { height?: number } | null): number {
+  const usable = finite(workArea?.height) ? Math.round(workArea!.height * MIN_HEIGHT_SHARE) : 0
+
+  return usable > 0 ? Math.min(MIN_HEIGHT, usable) : MIN_HEIGHT
+}
+
+// Ceiling paired with minHeightFor: a compact window may not restore taller than
+// MAX_HEIGHT_SHARE of its display.
+function maxHeightFor(workArea?: { width?: number; height?: number } | null): number {
+  const height = finite(workArea?.height) ? Math.round(workArea!.height) : 0
+  const width = finite(workArea?.width) ? Math.round(workArea!.width) : 0
+
+  if (height <= 0) {
+    return Number.POSITIVE_INFINITY
+  }
+
+  return width > 0 && width < COMPACT_WIDTH ? Math.round(height * MAX_HEIGHT_SHARE) : height
+}
+
 // Keep at least this much of the window over a display work area before we trust
 // a saved position, so the title bar stays grabbable after a monitor unplugs.
 const MIN_VISIBLE = 48
@@ -51,7 +89,11 @@ function sanitizeWindowState(raw?: any): SanitizedWindowState | null {
 
   const state: SanitizedWindowState = {
     width: Math.max(MIN_WIDTH, Math.round(raw.width)),
-    height: Math.max(MIN_HEIGHT, Math.round(raw.height)),
+    // Only garbage rejection here: the real height floor is display-aware (see
+    // minHeightFor). Flooring to MIN_HEIGHT first would turn every saved height
+    // on a short panel into "as tall as the display" and undo a deliberate
+    // smaller window.
+    height: Math.max(MIN_RESTORABLE_HEIGHT, Math.round(raw.height)),
     isMaximized: raw.isMaximized === true
   }
 
@@ -222,8 +264,10 @@ function computeWindowOptions(state: WindowOptions, displays, platform = process
   )
 
   if (cap.width && cap.height) {
+    const floor = minHeightFor({ height: cap.height })
+
     opts.width = clamp(opts.width, MIN_WIDTH, cap.width)
-    opts.height = clamp(opts.height, MIN_HEIGHT, cap.height)
+    opts.height = clamp(opts.height, floor, maxHeightFor(cap))
   }
 
   // The motivating restore-down failure is Windows-specific. Keeping the
@@ -234,7 +278,11 @@ function computeWindowOptions(state: WindowOptions, displays, platform = process
 
   if (staleWorkArea) {
     opts.width = clamp(Math.round(staleWorkArea.width * RECOVERED_WINDOW_RATIO), MIN_WIDTH, staleWorkArea.width)
-    opts.height = clamp(Math.round(staleWorkArea.height * RECOVERED_WINDOW_RATIO), MIN_HEIGHT, staleWorkArea.height)
+    opts.height = clamp(
+      Math.round(staleWorkArea.height * RECOVERED_WINDOW_RATIO),
+      minHeightFor(staleWorkArea),
+      maxHeightFor(staleWorkArea)
+    )
 
     return opts
   }
@@ -244,7 +292,7 @@ function computeWindowOptions(state: WindowOptions, displays, platform = process
 
     if (workArea) {
       opts.width = clamp(opts.width, MIN_WIDTH, workArea.width)
-      opts.height = clamp(opts.height, MIN_HEIGHT, workArea.height)
+      opts.height = clamp(opts.height, minHeightFor(workArea), maxHeightFor(workArea))
       opts.x = clamp(state.x, workArea.x, workArea.x + workArea.width - opts.width)
       opts.y = clamp(state.y, workArea.y, workArea.y + workArea.height - opts.height)
     }
@@ -301,9 +349,11 @@ export {
   debounce,
   GEOMETRY_EVENTS,
   matchingWorkArea,
+  maxHeightFor,
   MIN_HEIGHT,
   MIN_VISIBLE,
   MIN_WIDTH,
+  minHeightFor,
   sanitizeWindowState,
   windowSize
 }

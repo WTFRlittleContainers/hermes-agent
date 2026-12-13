@@ -16,6 +16,7 @@ import {
   matchingWorkArea,
   MIN_HEIGHT,
   MIN_WIDTH,
+  minHeightFor,
   sanitizeWindowState
 } from './window-state'
 
@@ -51,10 +52,10 @@ test('sanitizeWindowState keeps a valid full state and rounds HiDPI fractions', 
   })
 })
 
-test('sanitizeWindowState floors size to the minimums', () => {
+test('sanitizeWindowState floors absurd sizes but leaves the display floor to computeWindowOptions', () => {
   const state = sanitizeWindowState({ width: 10, height: 10 })
   assert.equal(state.width, MIN_WIDTH)
-  assert.equal(state.height, MIN_HEIGHT)
+  assert.equal(state.height, 200)
 })
 
 test('sanitizeWindowState drops a partial position but keeps the size', () => {
@@ -129,10 +130,29 @@ test('computeWindowOptions clamps a size larger than the only display', () => {
   assert.deepEqual(computeWindowOptions(saved, LAPTOP), { width: 1366, height: 728 })
 })
 
-test('computeWindowOptions keeps the MIN floor on a sub-minimum display', () => {
+test('computeWindowOptions fits a sub-minimum display instead of overflowing it', () => {
   const tiny = [{ workArea: { x: 0, y: 0, width: 360, height: 480 } }]
   const saved = sanitizeWindowState({ width: 2000, height: 1500 })
-  assert.deepEqual(computeWindowOptions(saved, tiny), { width: MIN_WIDTH, height: MIN_HEIGHT })
+  // A phone-class panel is shorter than MIN_HEIGHT: keep the width floor, and
+  // keep 18% of the height free for overlays that do not reserve space.
+  assert.deepEqual(computeWindowOptions(saved, tiny), { width: MIN_WIDTH, height: 394 })
+})
+
+test('computeWindowOptions caps a restored height per orientation on a phone-class panel', () => {
+  const portrait = [{ workArea: { x: 0, y: 0, width: 490, height: 654 } }]
+  const landscape = [{ workArea: { x: 0, y: 0, width: 654, height: 490 } }]
+  const saved = sanitizeWindowState({ width: 430, height: 517 })
+
+  // Portrait has room for the saved 517; landscape must not restore a window
+  // that swallows the bottom strip where the dock lives.
+  assert.deepEqual(computeWindowOptions(saved, portrait), { width: 430, height: 517 })
+  assert.deepEqual(computeWindowOptions(saved, landscape), { width: 430, height: 402 })
+})
+
+test('minHeightFor lowers the floor only when the display is shorter than it', () => {
+  assert.equal(minHeightFor({ height: 1040 }), MIN_HEIGHT)
+  assert.equal(minHeightFor({ height: 490 }), Math.round(490 * 0.7))
+  assert.equal(minHeightFor(null), MIN_HEIGHT)
 })
 
 test('computeWindowOptions does not clamp when displays are unknown', () => {
