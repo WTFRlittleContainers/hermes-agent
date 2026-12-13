@@ -689,7 +689,6 @@ import {
   bindGeometryPersistence,
   computeWindowOptions,
   debounce,
-  maxHeightFor,
   minHeightFor,
   sanitizeWindowState,
   MIN_WIDTH as WINDOW_MIN_WIDTH,
@@ -3317,12 +3316,6 @@ function readWindowState() {
 // on the next launch recognize the snapshot instead of guessing from geometry.
 function persistWindowState() {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || isAppSized(mainWindow)) {
-    return
-  }
-
-  // A keyboard strip squeezes the window; never record that squeezed height as the user's size,
-  // or the next launch would restore the shrunken window even with no keyboard around.
-  if (reservedStripFor(mainWindowOutput()) > 0) {
     return
   }
 
@@ -13176,156 +13169,14 @@ function closeQuickEntryWindow() {
   quickEntryWindow = null
 }
 
-// The restore clamp in computeWindowOptions only runs at startup. A window sized
-// in portrait keeps that height when the panel flips to landscape, which puts
-// the composer back under the dock strip, so re-clamp whenever the displays
-// change (rotation, monitor plug/unplug). Only ever shrinks.
-let displayFitHookInstalled = false
-
-// An on-screen keyboard that reserves a strip (layer-shell exclusive zone) is invisible to
-// Electron's workArea, so a window that sizes itself would hide its composer behind the keys.
-// The keyboard supervisor publishes the reserved strip; honour it and re-clamp when it changes.
-const OSK_RESERVED_PATH = path.join(os.homedir(), '.local/state/hingeboard-smart/reserved.json')
-
-// Electron's getBounds() on Wayland only reflects the last position *we* set, so a tiled window
-// never learns it was moved to the other panel — screen.getDisplayMatching() then points at the
-// wrong display. Ask niri which output the window is really on.
-function mainWindowOutput(): string | null {
-  try {
-    const windows = JSON.parse(
-      execFileSync('niri', ['msg', '--json', 'windows'], { encoding: 'utf8', timeout: 800 })
-    ) as Array<Record<string, unknown>>
-
-    const mine = windows.filter((w) => w.app_id === 'com.nousresearch.hermes')
-    const win = mine.find((w) => w.is_focused === true) ?? (mine.length === 1 ? mine[0] : null)
-
-    if (!win) {
-      return null
-    }
-
-    const workspaces = JSON.parse(
-      execFileSync('niri', ['msg', '--json', 'workspaces'], { encoding: 'utf8', timeout: 800 })
-    ) as Array<Record<string, unknown>>
-
-    const workspace = workspaces.find((w) => w.id === win.workspace_id)
-
-    return typeof workspace?.output === 'string' ? (workspace.output as string) : null
-  } catch {
-    return null
-  }
-}
-
-function reservedStripFor(output: string | null): number {
-  if (!output) {
-    return 0
-  }
-
-  try {
-    const stat = fs.statSync(OSK_RESERVED_PATH)
-
-    if (Date.now() - stat.mtimeMs > 120_000) {
-      return 0
-    }
-
-    const data = JSON.parse(fs.readFileSync(OSK_RESERVED_PATH, 'utf8')) as Record<string, unknown>
-
-    if (data.output !== output) {
-      return 0
-    }
-
-    const reserved = Number(data.reserved)
-
-    return Number.isFinite(reserved) && reserved > 0 ? Math.round(reserved) : 0
-  } catch {
-    return 0
-  }
-}
-
-function installDisplayFitHook() {
-  if (displayFitHookInstalled) {
-    return
-  }
-
-  displayFitHookInstalled = true
-  let preferredHeight = 0
-
-  const fit = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      return
-    }
-
-    const display = screen.getDisplayMatching(mainWindow.getBounds())
-    const output = mainWindowOutput()
-    const reserved = reservedStripFor(output)
-    const maxWidth = display.workArea.width
-    const maxHeight = Math.min(maxHeightFor(display.workArea), display.workArea.height - reserved)
-
-    if (!Number.isFinite(maxHeight) || maxHeight <= 0) {
-      return
-    }
-
-    const [width, height] = mainWindow.getSize()
-    const [minWidth, minHeight] = mainWindow.getMinimumSize()
-
-    // The minimum has to fit this display: a short landscape panel (or a strip) can be smaller than
-    // MIN_HEIGHT_SHARE of the display the window was created on, and setSize() is then rejected
-    // silently — leaving the window drawn past the edge of the screen.
-    const wantMin = Math.max(120, Math.min(minHeightFor(display.workArea), maxHeight))
-
-    if (Math.abs(minHeight - wantMin) > 1) {
-      mainWindow.setMinimumSize(minWidth, wantMin)
-    }
-
-    // remember a size that fits, so rotation/strip constraints can be undone later
-    if (reserved <= 0 && height <= maxHeight && width <= maxWidth) {
-      preferredHeight = height
-    }
-
-    // keep the height display-aware; niri owns the column width. Do not call
-    // setSize with a remembered width here: after a rotation the compositor may
-    // have just expanded the column, and an app-side shrink would undo it.
-    const targetWidth = Math.max(200, Math.min(width, maxWidth))
-    const targetHeight = Math.max(120, Math.min(preferredHeight || height, maxHeight))
-
-    if (Math.abs(height - targetHeight) > 1 || width > maxWidth) {
-      mainWindow.setSize(targetWidth, targetHeight)
-    }
-  }
-
-  screen.on('display-metrics-changed', fit)
-  screen.on('display-added', fit)
-  screen.on('display-removed', fit)
-
-  // Neither a rotation nor a keyboard strip always produces a usable display event, so poll the
-  // cheap things (work area + strip mtime) and only run the full fit — which spawns niri — on change.
-  let lastReservedMtime = 0
-  let lastWorkArea = ''
-
-  const timer = setInterval(() => {
-    let mtime = 0
-
-    try {
-      mtime = fs.statSync(OSK_RESERVED_PATH).mtimeMs
-    } catch {
-      mtime = 0
-    }
-
-    let workArea = ''
-
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      const wa = screen.getDisplayMatching(mainWindow.getBounds()).workArea
-      workArea = `${wa.width}x${wa.height}`
-    }
-
-    if (mtime !== lastReservedMtime || workArea !== lastWorkArea) {
-      lastReservedMtime = mtime
-      lastWorkArea = workArea
-      fit()
-    }
-  }, 2000)
-
-  timer.unref?.()
-}
+// NOTE (2026-12-12): the runtime display-fit hook that lived here (the
+// display-metrics re-clamp, the reserved.json strip consumer and the 2 s
+// work-area poll) was removed. Measured on the Duo it fought niri's remembered
+// column sizes in a self-sustaining resize loop (~2 WindowLayoutsChanged/s at
+// rest, landscape-only; see SystemNotes/2026-12-12-hermes-resize-loop.md in the
+// Duo vault). Runtime window geometry is owned by the compositor and the
+// Hingeboard supervisor (column reset + stability-gated height restore); this
+// app clamps only at launch, in window-state.ts's computeWindowOptions.
 
 function createWindow() {
   const icon = getAppIconPath()
@@ -13362,7 +13213,6 @@ function createWindow() {
   })
 
   const createdMainWindow = mainWindow
-  installDisplayFitHook()
   minimizeToTray.registerWindow(createdMainWindow, { closeToTray: true })
   registerChatWindow(createdMainWindow)
   const defaultRoute = desktopProfilePreferences.getDefault()
